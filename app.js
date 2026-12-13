@@ -1,0 +1,851 @@
+/* EventHub - event ticket storefront backed by Supabase.
+ *   Events and bundles: read and edited through the Supabase REST API.
+ *   Orders: created by the place_order() database function (prices and stock checked on the server).
+ *   Local browser storage keeps only the cart and this browser's order history.
+ */
+(function () {
+  'use strict';
+
+  const SUPABASE_URL = 'https://vyjwibcjrsaeoldueukg.supabase.co';
+  const SUPABASE_KEY = 'sb_publishable_xe-2dxPzevwbfwIdmDmHhQ_v5c0oxe6';
+
+  const KEYS = { cart: 'eh_cart', orders: 'eh_orders' };
+  const SESSION_KEY = 'eh_session';
+  let session = read(SESSION_KEY, null); // { access_token, refresh_token, expires_at, email }
+  const CATEGORIES = ['Music', 'Sports', 'Tech', 'Arts', 'Food & Drink', 'Business', 'Community'];
+  const MAX_PER_ORDER = 10; // max tickets (not packs) per event in one order
+
+  const app = document.getElementById('app');
+  const $ = (sel) => document.querySelector(sel);
+
+  /* ---------- helpers ---------- */
+  const money = (n) => new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(n);
+  const priceText = (n) => (n ? money(n) : 'Free');
+  const fmtDate = (iso) => (iso ? new Date(iso).toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short' }) : '');
+  const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+  const safeImage = (url) => (/^https?:\/\/[^"'()\s<>]+$/.test(url || '') ? url : '');
+  const imgStyle = (ev) => (ev.image ? `background-image:url("${ev.image}")` : '');
+  const remaining = (ev) => Math.max(0, ev.capacity - ev.sold);
+  const round2 = (n) => Math.round(n * 100) / 100;
+  const bundlesOf = (ev) => (Array.isArray(ev.bundles) ? ev.bundles : []);
+  const sameLine = (l, eventId, bundleId) => l.eventId === eventId && (l.bundleId || null) === (bundleId || null);
+
+  function toLocalInput(iso) {
+    const d = new Date(iso);
+    const p = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+  }
+
+  function read(key, fallback) {
+    try {
+      const v = localStorage.getItem(key);
+      return v === null ? fallback : JSON.parse(v);
+    } catch (err) {
+      return fallback;
+    }
+  }
+  function write(key, value) {
+    localStorage.setItem(key, JSON.stringify(value));
+  }
+
+  /* ---------- Supabase API ---------- */
+  async function request(url, { method = 'GET', body, prefer, anonymous = false } = {}) {
+    const headers = { apikey: SUPABASE_KEY, 'Content-Type': 'application/json' };
+    if (prefer) headers.Prefer = prefer;
+    const token = anonymous ? null : await getAccessToken();
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const res = await fetch(url, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+    const text = await res.text();
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch (err) { data = text; }
+    if (!res.ok) {
+      const msg = (data && typeof data === 'object' && (data.message || data.msg || data.error_description || data.hint)) || `Request failed (${res.status})`;
+      throw new Error(msg);
+    }
+    return data;
+  }
+  const api = (path, opts) => request(`${SUPABASE_URL}/rest/v1/${path}`, opts);
+  const rpc = (name, args) => request(`${SUPABASE_URL}/rest/v1/rpc/${name}`, { method: 'POST', body: args });
+
+  /* ---------- auth (Supabase Auth, email + password) ---------- */
+  function saveSession(data) {
+    session = {
+      access_token: data.access_token,
+      refresh_token: data.refresh_token,
+      expires_at: Math.floor(Date.now() / 1000) + (data.expires_in || 3600),
+      email: (data.user && data.user.email) || ''
+    };
+    write(SESSION_KEY, session);
+  }
+
+  function clearSession() {
+    session = null;
+    localStorage.removeItem(SESSION_KEY);
+  }
+
+  // Returns a valid access token, refreshing it when it is close to expiring.
+  async function getAccessToken() {
+    if (!session) return null;
+    if (session.expires_at - 60 > Date.now() / 1000) return session.access_token;
+    try {
+      const data = await request(`${SUPABASE_URL}/auth/v1/token?grant_type=refresh_token`, {
+        method: 'POST',
+        body: { refresh_token: session.refresh_token },
+        anonymous: true
+      });
+      saveSession(data);
+      return session.access_token;
+    } catch (err) {
+      clearSession();
+      return null;
+    }
+  }
+
+  async function signIn(email, password) {
+    const data = await request(`${SUPABASE_URL}/auth/v1/token?grant_type=password`, {
+      method: 'POST',
+      body: { email, password },
+      anonymous: true
+    });
+    saveSession(data);
+  }
+
+  async function signOutAndGo() {
+    const token = await getAccessToken();
+    if (token) {
+      try { await request(`${SUPABASE_URL}/auth/v1/logout`, { method: 'POST', body: {} }); } catch (err) { /* ignore */ }
+    }
+    clearSession();
+    flashMsg('success', 'Signed out.');
+    location.hash = '#/';
+    return render();
+  }
+
+  // True only for accounts listed in the admins table (checked by the database).
+  async function checkAdmin() {
+    try {
+      return (await rpc('is_admin', {})) === true;
+    } catch (err) {
+      return false;
+    }
+  }
+
+  async function doLogin(form) {
+    const fd = new FormData(form);
+    const email = String(fd.get('email') || '').trim();
+    const password = String(fd.get('password') || '');
+    const btn = form.querySelector('button[type="submit"]');
+    if (btn) btn.disabled = true;
+    try {
+      await signIn(email, password);
+      flashMsg('success', 'Signed in.');
+      location.hash = '#/admin';
+      await render();
+    } catch (err) {
+      if (btn) btn.disabled = false;
+      inlineError(form, `Sign-in failed: ${err.message || 'check your email and password.'}`);
+    }
+  }
+
+  function updateAuthLink() {
+    const link = $('#auth-link');
+    if (!link) return;
+    link.textContent = session ? 'Sign out' : 'Sign in';
+    link.setAttribute('href', session ? '#/' : '#/login');
+  }
+
+  /* ---------- data layer ---------- */
+  const state = { events: [], loadError: null };
+
+  // Converts a database row (with its bundles) into the shape the views use.
+  function toEvent(r) {
+    return {
+      id: r.id,
+      title: r.title,
+      category: r.category,
+      date: r.date,
+      venue: r.venue,
+      city: r.city,
+      description: r.description || '',
+      price: Number(r.price),
+      capacity: r.capacity,
+      sold: r.sold,
+      image: r.image || '',
+      bundles: (r.ticket_bundles || [])
+        .slice()
+        .sort((a, b) => a.position - b.position)
+        .map((b) => ({ id: b.id, name: b.name, tickets: b.tickets, price: Number(b.price) }))
+    };
+  }
+
+  async function loadEvents() {
+    const rows = await api('events?select=*,ticket_bundles(id,name,tickets,price,position)&order=date.asc');
+    state.events = rows.map(toEvent);
+  }
+
+  function getEvent(id) { return state.events.find((e) => e.id === id); }
+
+  function getCart() { const c = read(KEYS.cart, []); return Array.isArray(c) ? c : []; }
+  function saveCart(cart) { write(KEYS.cart, cart); updateCartBadge(); }
+
+  function getOrders() { const o = read(KEYS.orders, []); return Array.isArray(o) ? o : []; }
+
+  /* ---------- flash messages ---------- */
+  let flash = null;
+  function flashMsg(type, text) { flash = { type, text }; }
+  function takeFlash() { const f = flash; flash = null; return f; }
+
+  function inlineError(form, msg) {
+    let n = form.querySelector('.notice');
+    if (!n) {
+      n = document.createElement('div');
+      n.className = 'notice error';
+      form.prepend(n);
+    }
+    n.textContent = msg;
+  }
+
+  /* ---------- ticket options (single tickets and bundles) ---------- */
+  // Returns { label, tickets, price } for a single ticket (bundleId null) or a bundle, or null if gone.
+  function findUnit(ev, bundleId) {
+    if (!ev) return null;
+    if (!bundleId) return { label: 'Single ticket', tickets: 1, price: ev.price };
+    const b = bundlesOf(ev).find((x) => x.id === bundleId);
+    return b ? { label: b.name, tickets: b.tickets, price: b.price } : null;
+  }
+
+  // Tickets (not packs) this event already has in the cart.
+  function ticketsInCart(cart, ev) {
+    return cart.reduce((sum, l) => {
+      if (l.eventId !== ev.id) return sum;
+      const u = findUnit(ev, l.bundleId);
+      return sum + (u ? u.tickets * l.qty : 0);
+    }, 0);
+  }
+
+  // How many tickets this shopper may still add for the event.
+  function ticketsAllowed(cart, ev) {
+    return Math.max(0, Math.min(remaining(ev), MAX_PER_ORDER) - ticketsInCart(cart, ev));
+  }
+
+  // Cart lines that still point at a real event and ticket option.
+  function validCart() {
+    return getCart().filter((l) => {
+      const ev = getEvent(l.eventId);
+      return ev && findUnit(ev, l.bundleId) && l.qty > 0;
+    });
+  }
+
+  /* ---------- cart actions ---------- */
+  function addToCart(eventId, bundleId, qty) {
+    const ev = getEvent(eventId);
+    if (!ev) return;
+    const unit = findUnit(ev, bundleId);
+    if (!unit) return flashMsg('error', 'That ticket option is no longer available.');
+    if (remaining(ev) === 0) return flashMsg('error', 'Sorry, this event is sold out.');
+    const cart = getCart();
+    const allowed = ticketsAllowed(cart, ev);
+    if (unit.tickets * qty > allowed) {
+      return flashMsg('error', `You can add at most ${allowed} more ticket(s) for this event.`);
+    }
+    const line = cart.find((l) => sameLine(l, eventId, bundleId));
+    if (line) line.qty += qty;
+    else cart.push({ eventId, bundleId: bundleId || null, qty });
+    saveCart(cart);
+    flashMsg('success', `Added ${qty} × ${unit.label} for ${ev.title} to your cart.`);
+  }
+
+  function changeQty(eventId, bundleId, delta) {
+    const ev = getEvent(eventId);
+    const unit = findUnit(ev, bundleId);
+    const cart = getCart();
+    const line = cart.find((l) => sameLine(l, eventId, bundleId));
+    if (!ev || !unit || !line) return render();
+    const next = line.qty + delta;
+    if (next < 1) return removeFromCart(eventId, bundleId);
+    const otherTickets = ticketsInCart(cart, ev) - unit.tickets * line.qty;
+    const cap = Math.min(remaining(ev), MAX_PER_ORDER);
+    if (otherTickets + unit.tickets * next > cap) {
+      flashMsg('error', `Only ${cap - otherTickets} more ticket(s) can be added for ${ev.title}.`);
+    } else {
+      line.qty = next;
+      saveCart(cart);
+    }
+    return render();
+  }
+
+  function removeFromCart(eventId, bundleId) {
+    saveCart(getCart().filter((l) => !sameLine(l, eventId, bundleId)));
+    return render();
+  }
+
+  function cartLines() {
+    const items = [];
+    let total = 0;
+    for (const line of validCart()) {
+      const ev = getEvent(line.eventId);
+      const unit = findUnit(ev, line.bundleId);
+      const lineTotal = round2(unit.price * line.qty);
+      total += lineTotal;
+      items.push({ ev, bundleId: line.bundleId || null, unit, qty: line.qty, tickets: unit.tickets * line.qty, lineTotal });
+    }
+    return { items, total: round2(total) };
+  }
+
+  /* ---------- checkout ---------- */
+  async function placeOrder(form) {
+    const fd = new FormData(form);
+    const name = String(fd.get('name') || '').trim();
+    const email = String(fd.get('email') || '').trim();
+    if (!name) return inlineError(form, 'Please enter your name.');
+    if (!/^\S+@\S+\.\S+$/.test(email)) return inlineError(form, 'Please enter a valid email address.');
+
+    const items = validCart().map((l) => ({ event_id: l.eventId, bundle_id: l.bundleId || null, qty: l.qty }));
+    if (!items.length) return inlineError(form, 'Your cart is empty.');
+
+    const submit = form.querySelector('button[type="submit"]');
+    if (submit) submit.disabled = true;
+    try {
+      // The database checks prices and availability and records the order.
+      const order = await rpc('place_order', { p_name: name, p_email: email, p_items: items });
+      write(KEYS.orders, [order, ...getOrders()]);
+      saveCart([]);
+      flashMsg('success', `Order ${order.id} placed. Your tickets are listed below.`);
+      location.hash = '#/orders';
+      await render();
+    } catch (err) {
+      if (submit) submit.disabled = false;
+      inlineError(form, err.message);
+    }
+  }
+
+  /* ---------- admin actions ---------- */
+  // Parses "Name | tickets | price" lines. Keeps existing bundle IDs when names match.
+  function parseBundles(text, previous, capacity) {
+    const lines = String(text || '').split('\n').map((s) => s.trim()).filter(Boolean);
+    return lines.map((line, i) => {
+      const parts = line.split('|').map((s) => s.trim());
+      if (parts.length !== 3 || !parts[0]) {
+        throw new Error(`Bundle line ${i + 1} must look like: Name | tickets | price`);
+      }
+      const [name, ticketsRaw, priceRaw] = parts;
+      const tickets = Math.floor(Number(ticketsRaw));
+      const price = round2(Number(priceRaw));
+      if (!(tickets >= 2)) throw new Error(`Bundle "${name}" must include at least 2 tickets.`);
+      if (tickets > capacity) throw new Error(`Bundle "${name}" has more tickets than the total capacity.`);
+      if (!(price >= 0)) throw new Error(`Bundle "${name}" needs a price of 0 or more.`);
+      const match = previous.find((p) => p.name === name);
+      return { id: match ? match.id : 'b-' + uid(), name, tickets, price };
+    });
+  }
+
+  async function saveEventFromForm(form) {
+    const f = Object.fromEntries(new FormData(form));
+    const title = (f.title || '').trim();
+    const venue = (f.venue || '').trim();
+    const city = (f.city || '').trim();
+    const description = (f.description || '').trim();
+    const category = f.category || CATEGORIES[0];
+    const date = new Date(f.date);
+    const price = round2(Number(f.price));
+    const capacity = Math.floor(Number(f.capacity));
+    const imageRaw = (f.image || '').trim();
+    const image = safeImage(imageRaw);
+
+    if (!title) return inlineError(form, 'Please enter a title.');
+    if (!f.date || isNaN(date)) return inlineError(form, 'Please pick a valid date and time.');
+    if (!venue || !city) return inlineError(form, 'Please enter a venue and city.');
+    if (!(price >= 0)) return inlineError(form, 'Price must be 0 or more.');
+    if (!(capacity >= 1)) return inlineError(form, 'Total tickets must be at least 1.');
+    if (imageRaw && !image) return inlineError(form, 'Image must be a full http:// or https:// link.');
+
+    const ev = f.id ? getEvent(f.id) : null;
+    if (f.id && !ev) return inlineError(form, 'That event no longer exists.');
+    if (ev && capacity < ev.sold) return inlineError(form, `Total tickets cannot be lower than the ${ev.sold} already sold.`);
+
+    let bundles;
+    try {
+      bundles = parseBundles(f.bundles, ev ? bundlesOf(ev) : [], capacity);
+    } catch (err) {
+      return inlineError(form, err.message);
+    }
+
+    const row = { title, category, date: date.toISOString(), venue, city, description, price, capacity, image };
+    try {
+      let id = ev ? ev.id : null;
+      if (ev) {
+        await api(`events?id=eq.${encodeURIComponent(id)}`, { method: 'PATCH', body: row, prefer: 'return=minimal' });
+      } else {
+        id = 'evt-' + uid();
+        await api('events', { method: 'POST', body: { id, ...row }, prefer: 'return=minimal' });
+      }
+      // Replace the bundle list for this event.
+      await api(`ticket_bundles?event_id=eq.${encodeURIComponent(id)}`, { method: 'DELETE', prefer: 'return=minimal' });
+      if (bundles.length) {
+        await api('ticket_bundles', {
+          method: 'POST',
+          body: bundles.map((b, i) => ({ id: b.id, event_id: id, name: b.name, tickets: b.tickets, price: b.price, position: i })),
+          prefer: 'return=minimal'
+        });
+      }
+      flashMsg('success', ev ? 'Event updated.' : 'Event created and now visible on the browse page.');
+      location.hash = '#/admin';
+      await render();
+    } catch (err) {
+      inlineError(form, err.message);
+    }
+  }
+
+  async function deleteEvent(id) {
+    const ev = getEvent(id);
+    if (!ev) return;
+    const msg = ev.sold > 0
+      ? `"${ev.title}" already has ${ev.sold} ticket(s) sold. Delete it anyway? Existing orders stay in My Tickets.`
+      : `Delete "${ev.title}"?`;
+    if (!confirm(msg)) return;
+    try {
+      await api(`events?id=eq.${encodeURIComponent(id)}`, { method: 'DELETE', prefer: 'return=minimal' });
+      saveCart(getCart().filter((l) => l.eventId !== id));
+      flashMsg('success', 'Event deleted.');
+    } catch (err) {
+      flashMsg('error', err.message);
+    }
+    await render();
+  }
+
+  /* ---------- views ---------- */
+  const homeFilter = { q: '', cat: '' };
+
+  function gridHtml() {
+    if (!state.events.length) {
+      return state.loadError
+        ? ''
+        : '<div class="empty" style="grid-column:1/-1"><h2>No events yet</h2><p>Add one in Manage Events.</p></div>';
+    }
+    const q = homeFilter.q.trim().toLowerCase();
+    const list = state.events
+      .filter((ev) => (!homeFilter.cat || ev.category === homeFilter.cat))
+      .filter((ev) => !q || [ev.title, ev.venue, ev.city, ev.category].join(' ').toLowerCase().includes(q))
+      .sort((a, b) => new Date(a.date) - new Date(b.date));
+
+    if (!list.length) {
+      return '<div class="empty" style="grid-column:1/-1"><h2>No events found</h2><p>Try a different search or category.</p></div>';
+    }
+    return list.map((ev) => {
+      const left = remaining(ev);
+      const priceLine = left === 0
+        ? '<span class="tag sold-out">Sold out</span>'
+        : `${priceText(ev.price)} &middot; ${left} left`;
+      const bundleTag = bundlesOf(ev).length ? ' <span class="tag">Bundles</span>' : '';
+      return `
+        <a class="card-link" href="#/event/${esc(ev.id)}">
+          <div class="card">
+            <div class="card-img" style="${imgStyle(ev)}"></div>
+            <div class="card-body">
+              <span class="tag">${esc(ev.category)}</span>${bundleTag}
+              <h3>${esc(ev.title)}</h3>
+              <div class="card-meta">${esc(fmtDate(ev.date))}<br>${esc(ev.venue)}, ${esc(ev.city)}</div>
+              <div class="card-price">${priceLine}</div>
+            </div>
+          </div>
+        </a>`;
+    }).join('');
+  }
+
+  function viewHome() {
+    return `
+      <div class="section-head">
+        <div>
+          <h1>Upcoming events</h1>
+          <p class="muted">Find tickets for something you'll enjoy.</p>
+        </div>
+      </div>
+      <div class="toolbar">
+        <input id="search" type="search" placeholder="Search events, venues or cities" value="${esc(homeFilter.q)}" />
+        <select id="cat">
+          <option value="">All categories</option>
+          ${CATEGORIES.map((c) => `<option ${homeFilter.cat === c ? 'selected' : ''}>${esc(c)}</option>`).join('')}
+        </select>
+      </div>
+      <div id="grid" class="grid">${gridHtml()}</div>`;
+  }
+
+  function notFound() {
+    return '<div class="empty"><h2>Page not found</h2><p><a href="#/">Back to events</a></p></div>';
+  }
+
+  // Quantity dropdown for one ticket option (packs), limited by what the shopper may still add.
+  function qtyOptions(ev, cart, unit) {
+    const n = Math.floor(ticketsAllowed(cart, ev) / unit.tickets);
+    return Array.from({ length: n }, (_, i) => `<option value="${i + 1}">${i + 1}</option>`).join('');
+  }
+
+  function viewEvent(id) {
+    const ev = getEvent(id);
+    if (!ev) return notFound();
+    const cart = getCart();
+    const left = remaining(ev);
+
+    const options = [
+      { id: '', label: 'Single ticket', tickets: 1, price: ev.price },
+      ...bundlesOf(ev).map((b) => ({ id: b.id, label: b.name, tickets: b.tickets, price: b.price }))
+    ];
+    const allowed = ticketsAllowed(cart, ev);
+    const fits = (o) => o.tickets <= allowed;
+    const firstFit = options.find(fits);
+
+    const optionHtml = options.map((o) => `
+      <option value="${esc(o.id)}" ${firstFit && o.id === firstFit.id ? 'selected' : ''} ${fits(o) ? '' : 'disabled'}>
+        ${esc(o.label)} &middot; ${priceText(o.price)} &middot; ${o.tickets} ticket${o.tickets > 1 ? 's' : ''}${fits(o) ? '' : ' (not enough left)'}
+      </option>`).join('');
+
+    let buyBox;
+    if (!firstFit) {
+      buyBox = `<button class="btn btn-block" disabled>${left === 0 ? 'Sold out' : 'Order limit reached'}</button>
+                ${left > 0 ? '<p class="small muted">You already have the maximum for this event in your cart.</p>' : ''}`;
+    } else {
+      buyBox = `
+        <div class="field" style="margin-top:16px">
+          <label for="bundle">Ticket option</label>
+          <select id="bundle" data-id="${esc(ev.id)}">${optionHtml}</select>
+        </div>
+        <div class="field">
+          <label for="qty">Quantity</label>
+          <select id="qty">${qtyOptions(ev, cart, firstFit)}</select>
+        </div>
+        <button class="btn btn-block" data-action="add" data-id="${esc(ev.id)}">Add to cart</button>`;
+    }
+
+    return `
+      <a href="#/">&larr; Back to events</a>
+      <div class="detail" style="margin-top:16px">
+        <div>
+          <div class="detail-img" style="${imgStyle(ev)}"></div>
+          <span class="tag">${esc(ev.category)}</span>
+          <h1 style="margin-top:10px">${esc(ev.title)}</h1>
+          <p class="muted">${esc(fmtDate(ev.date))} &middot; ${esc(ev.venue)}, ${esc(ev.city)}</p>
+          <h2>About this event</h2>
+          <div class="detail-desc">${esc(ev.description)}</div>
+        </div>
+        <aside class="panel ticket-box">
+          <div class="muted">Single ticket</div>
+          <div class="price-big">${priceText(ev.price)}</div>
+          <div class="small muted">${left === 0 ? 'Sold out' : `${left} tickets left`}</div>
+          ${buyBox}
+        </aside>
+      </div>`;
+  }
+
+  function viewCart() {
+    const { items, total } = cartLines();
+    if (!items.length) {
+      return `<div class="empty"><h2>Your cart is empty</h2><p>Find an event you like and add tickets.</p>
+              <p><a class="btn" href="#/">Browse events</a></p></div>`;
+    }
+    const rows = items.map(({ ev, bundleId, unit, qty, tickets, lineTotal }) => `
+      <div class="cart-item">
+        <div>
+          <h3><a href="#/event/${esc(ev.id)}">${esc(ev.title)}</a></h3>
+          <div class="small muted">${esc(fmtDate(ev.date))} &middot; ${esc(ev.venue)}</div>
+          <div class="small">${esc(unit.label)} &middot; ${priceText(unit.price)} each &middot; ${tickets} ticket${tickets > 1 ? 's' : ''}</div>
+        </div>
+        <div class="qty">
+          <button data-action="dec" data-id="${esc(ev.id)}" data-bundle="${esc(bundleId || '')}">&minus;</button>
+          <span>${qty}</span>
+          <button data-action="inc" data-id="${esc(ev.id)}" data-bundle="${esc(bundleId || '')}">+</button>
+        </div>
+        <div><strong>${money(lineTotal)}</strong></div>
+        <button class="btn btn-secondary btn-small" data-action="remove" data-id="${esc(ev.id)}" data-bundle="${esc(bundleId || '')}">Remove</button>
+      </div>`).join('');
+    return `
+      <h1>Your cart</h1>
+      <div class="cart-layout">
+        <div class="panel">${rows}</div>
+        <aside class="panel">
+          <div class="summary-line"><span>Subtotal</span><span>${money(total)}</span></div>
+          <div class="summary-line summary-total"><span>Total</span><span>${money(total)}</span></div>
+          <a class="btn btn-block" href="#/checkout" style="margin-top:12px">Checkout</a>
+        </aside>
+      </div>`;
+  }
+
+  function viewCheckout() {
+    const { items, total } = cartLines();
+    if (!items.length) {
+      return '<div class="empty"><h2>Nothing to check out</h2><p><a class="btn" href="#/">Browse events</a></p></div>';
+    }
+    const summary = items.map(({ ev, unit, qty, lineTotal }) => `
+      <div class="summary-line"><span>${esc(ev.title)}<br><span class="small muted">${esc(unit.label)} &times; ${qty}</span></span><span>${money(lineTotal)}</span></div>`).join('');
+    return `
+      <h1>Checkout</h1>
+      <div class="cart-layout">
+        <form class="panel" data-form="checkout">
+          <h2>Your details</h2>
+          <div class="field">
+            <label for="name">Full name</label>
+            <input id="name" name="name" required autocomplete="name" />
+          </div>
+          <div class="field">
+            <label for="email">Email for your tickets</label>
+            <input id="email" name="email" type="email" required autocomplete="email" />
+          </div>
+          <p class="small muted">Demo checkout: no payment is taken. Ticket counts are updated in the Supabase database.</p>
+          <button class="btn" type="submit">Place order</button>
+          <a class="btn btn-secondary" href="#/cart">Back to cart</a>
+        </form>
+        <aside class="panel">
+          <h2>Order summary</h2>
+          ${summary}
+          <div class="summary-line summary-total"><span>Total</span><span>${money(total)}</span></div>
+        </aside>
+      </div>`;
+  }
+
+  function viewOrders() {
+    const orders = getOrders();
+    if (!orders.length) {
+      return '<div class="empty"><h2>No tickets yet</h2><p>Tickets you buy in this browser will show up here.</p><p><a class="btn" href="#/">Browse events</a></p></div>';
+    }
+    return `
+      <h1>My tickets</h1>
+      <p class="muted">Orders placed from this browser.</p>
+      ${orders.map((o) => `
+        <div class="panel" style="margin-bottom:16px">
+          <div class="section-head">
+            <div>
+              <strong>${esc(o.id)}</strong>
+              <div class="small muted">${esc(fmtDate(o.createdAt))} &middot; ${esc(o.buyer?.name)} (${esc(o.buyer?.email)})</div>
+            </div>
+            <strong>${money(o.total)}</strong>
+          </div>
+          ${o.items.map((i) => `
+            <div class="summary-line">
+              <span>${esc(i.title)} &middot; ${esc(i.label || 'Single ticket')} &times; ${i.qty}<br><span class="small muted">${esc(fmtDate(i.date))} &middot; ${esc(i.venue)}</span></span>
+              <span>${money(i.lineTotal ?? i.unitPrice * i.qty)}</span>
+            </div>`).join('')}
+        </div>`).join('')}`;
+  }
+
+  function viewLogin() {
+    if (session) {
+      return `<div class="panel" style="max-width:420px;margin:0 auto">
+        <h1>Signed in</h1>
+        <p class="muted">${esc(session.email)}</p>
+        <p><a class="btn" href="#/admin">Manage events</a>
+        <button class="btn btn-secondary" data-action="signout">Sign out</button></p>
+      </div>`;
+    }
+    return `<div class="panel" style="max-width:420px;margin:0 auto">
+      <h1>Admin sign in</h1>
+      <p class="muted">Only event managers can sign in here.</p>
+      <form data-form="login">
+        <div class="field"><label for="login-email">Email</label>
+          <input id="login-email" name="email" type="email" required autocomplete="username" /></div>
+        <div class="field"><label for="login-password">Password</label>
+          <input id="login-password" name="password" type="password" required autocomplete="current-password" /></div>
+        <button class="btn btn-block" type="submit">Sign in</button>
+      </form>
+    </div>`;
+  }
+
+  function viewNoAccess() {
+    return `<div class="empty"><h2>No admin access</h2>
+      <p>${esc(session ? session.email : '')} is signed in, but this account is not an event manager.</p>
+      <p><button class="btn btn-secondary" data-action="signout">Sign out</button></p></div>`;
+  }
+
+  function bundlesText(ev) {
+    return bundlesOf(ev).map((b) => `${b.name} | ${b.tickets} | ${b.price}`).join('\n');
+  }
+
+  function viewAdmin(editId) {
+    const events = state.events.slice().sort((a, b) => new Date(a.date) - new Date(b.date));
+    const ev = editId ? getEvent(editId) : null;
+    const v = ev || { title: '', category: CATEGORIES[0], date: '', venue: '', city: '', description: '', price: 0, capacity: 100, image: '', bundles: [] };
+    const dtVal = ev && ev.date ? toLocalInput(ev.date) : '';
+
+    const rows = events.length
+      ? events.map((e) => `
+          <tr>
+            <td><strong>${esc(e.title)}</strong><div class="small muted">${esc(e.city)}${bundlesOf(e).length ? ` &middot; ${bundlesOf(e).length} bundle(s)` : ''}</div></td>
+            <td class="small">${esc(fmtDate(e.date))}</td>
+            <td>${e.sold} / ${e.capacity}</td>
+            <td class="actions">
+              <a class="btn btn-secondary btn-small" href="#/admin/${esc(e.id)}">Edit</a>
+              <button class="btn btn-danger btn-small" data-action="delete" data-id="${esc(e.id)}">Delete</button>
+            </td>
+          </tr>`).join('')
+      : '<tr><td colspan="4" class="muted">No events yet.</td></tr>';
+
+    return `
+      <div class="admin-layout">
+        <div class="panel">
+          <h2>${ev ? 'Edit event' : 'Create event'}</h2>
+          <form data-form="event">
+            <input type="hidden" name="id" value="${ev ? esc(ev.id) : ''}" />
+            <div class="field"><label for="f-title">Title</label>
+              <input id="f-title" name="title" required value="${esc(v.title)}" /></div>
+            <div class="row">
+              <div class="field"><label for="f-cat">Category</label>
+                <select id="f-cat" name="category">
+                  ${CATEGORIES.map((c) => `<option ${c === v.category ? 'selected' : ''}>${esc(c)}</option>`).join('')}
+                </select></div>
+              <div class="field"><label for="f-date">Date &amp; time</label>
+                <input id="f-date" type="datetime-local" name="date" required value="${dtVal}" /></div>
+            </div>
+            <div class="row">
+              <div class="field"><label for="f-venue">Venue</label>
+                <input id="f-venue" name="venue" required value="${esc(v.venue)}" /></div>
+              <div class="field"><label for="f-city">City</label>
+                <input id="f-city" name="city" required value="${esc(v.city)}" /></div>
+            </div>
+            <div class="row">
+              <div class="field"><label for="f-price">Single ticket price (USD, 0 for free)</label>
+                <input id="f-price" type="number" name="price" min="0" step="0.01" required value="${v.price}" /></div>
+              <div class="field"><label for="f-cap">Total tickets</label>
+                <input id="f-cap" type="number" name="capacity" min="1" step="1" required value="${v.capacity}" /></div>
+            </div>
+            <div class="field"><label for="f-bundles">Bundles (optional, one per line)</label>
+              <textarea id="f-bundles" name="bundles" rows="3" placeholder="Family 4-pack | 4 | 64">${esc(bundlesText(v))}</textarea>
+              <div class="small muted">Format: Name | tickets | price. A bundle uses that many tickets from the total.</div></div>
+            <div class="field"><label for="f-img">Image URL (optional)</label>
+              <input id="f-img" name="image" placeholder="https://..." value="${esc(v.image)}" /></div>
+            <div class="field"><label for="f-desc">Description</label>
+              <textarea id="f-desc" name="description" rows="5">${esc(v.description)}</textarea></div>
+            <button class="btn" type="submit">${ev ? 'Save changes' : 'Create event'}</button>
+            ${ev ? '<a class="btn btn-secondary" href="#/admin">Cancel</a>' : ''}
+          </form>
+        </div>
+        <div>
+          <div class="section-head">
+            <h2>All events (${events.length})</h2>
+          </div>
+          <table>
+            <thead><tr><th>Event</th><th>Date</th><th>Sold</th><th></th></tr></thead>
+            <tbody>${rows}</tbody>
+          </table>
+        </div>
+      </div>`;
+  }
+
+  /* ---------- router ---------- */
+  function route() {
+    const parts = decodeURIComponent(location.hash.replace(/^#/, '')).split('/').filter(Boolean);
+    switch (parts[0]) {
+      case 'event': return { name: 'event', id: parts[1] };
+      case 'cart': return { name: 'cart' };
+      case 'checkout': return { name: 'checkout' };
+      case 'orders': return { name: 'orders' };
+      case 'login': return { name: 'login' };
+      case 'admin': return { name: 'admin', id: parts[1] || null };
+      default: return { name: 'home' };
+    }
+  }
+
+  function updateCartBadge() {
+    const count = cartLines().items.reduce((sum, i) => sum + i.tickets, 0);
+    const badge = $('#cart-count');
+    if (badge) badge.textContent = count;
+  }
+
+  let rendering = 0;
+  async function render() {
+    const ticket = ++rendering;
+    try {
+      await loadEvents();
+      state.loadError = null;
+    } catch (err) {
+      state.loadError = err.message;
+    }
+    if (ticket !== rendering) return; // a newer render has started
+
+    const r = route();
+    const isAdmin = r.name === 'admin' && session ? await checkAdmin() : false;
+    if (ticket !== rendering) return;
+
+    let html;
+    switch (r.name) {
+      case 'event': html = viewEvent(r.id); break;
+      case 'cart': html = viewCart(); break;
+      case 'checkout': html = viewCheckout(); break;
+      case 'orders': html = viewOrders(); break;
+      case 'login': html = viewLogin(); break;
+      case 'admin':
+        if (!session) {
+          flashMsg('info', 'Please sign in to manage events.');
+          html = viewLogin();
+        } else if (!isAdmin) {
+          html = viewNoAccess();
+        } else {
+          html = viewAdmin(r.id);
+        }
+        break;
+      default: html = viewHome();
+    }
+    updateAuthLink();
+    const f = takeFlash();
+    const banner = state.loadError
+      ? `<div class="notice error">Could not load events from the database: ${esc(state.loadError)}</div>`
+      : '';
+    app.innerHTML = banner + (f ? `<div class="notice ${f.type}">${esc(f.text)}</div>` : '') + html;
+    updateCartBadge();
+  }
+
+  /* ---------- events ---------- */
+  app.addEventListener('click', (e) => {
+    const el = e.target.closest('[data-action]');
+    if (!el) return;
+    const action = el.dataset.action;
+    const id = el.dataset.id;
+    const bundle = el.dataset.bundle || null;
+    switch (action) {
+      case 'add': {
+        const qty = Number(($('#qty') || {}).value || 1);
+        const bundleSel = $('#bundle');
+        addToCart(id, bundleSel && bundleSel.value ? bundleSel.value : null, qty);
+        render();
+        break;
+      }
+      case 'inc': changeQty(id, bundle, 1); break;
+      case 'dec': changeQty(id, bundle, -1); break;
+      case 'remove': removeFromCart(id, bundle); break;
+      case 'delete': deleteEvent(id); break;
+      case 'signout': signOutAndGo(); break;
+    }
+  });
+
+  app.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const form = e.target;
+    if (form.dataset.form === 'checkout') placeOrder(form);
+    else if (form.dataset.form === 'event') saveEventFromForm(form);
+    else if (form.dataset.form === 'login') doLogin(form);
+  });
+
+  app.addEventListener('input', (e) => {
+    const t = e.target;
+    if (t.id === 'search' || t.id === 'cat') {
+      homeFilter.q = $('#search').value;
+      homeFilter.cat = $('#cat').value;
+      const grid = $('#grid');
+      if (grid) grid.innerHTML = gridHtml();
+    } else if (t.id === 'bundle') {
+      // Changing the ticket option refreshes the quantity choices.
+      const ev = getEvent(t.dataset.id);
+      const unit = findUnit(ev, t.value || null);
+      const qty = $('#qty');
+      if (ev && unit && qty) qty.innerHTML = qtyOptions(ev, getCart(), unit);
+    }
+  });
+
+  document.getElementById('auth-link').addEventListener('click', (e) => {
+    if (!session) return; // signed out: the link goes to #/login
+    e.preventDefault();
+    signOutAndGo();
+  });
+
+  window.addEventListener('hashchange', render);
+
+  render();
+})();

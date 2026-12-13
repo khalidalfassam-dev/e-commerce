@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>EventHub - Tickets for Events</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a href="#/" class="brand">EventHub</a>
+      <nav class="nav">
+        <a href="#/">Browse</a>
+        <a href="#/orders">My Tickets</a>
+        <a href="#/admin">Manage Events</a>
+        <a href="#/login" id="auth-link">Sign in</a>
+        <a href="#/cart" class="cart-link">Cart <span id="cart-count" class="badge">0</span></a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="app" class="container"></main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <p>EventHub &middot; Demo storefront. Events and orders are stored in Supabase; your cart and order history are kept in this browser.</p>
+    </div>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>
