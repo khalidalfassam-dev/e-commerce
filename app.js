@@ -131,6 +131,59 @@
     }
   }
 
+  // Uploads an image to the public "event-images" bucket. Only admins may upload (enforced by Storage policies).
+  async function uploadEventImage(file) {
+    const token = await getAccessToken();
+    if (!token) throw new Error('please sign in again.');
+    const ext = ((file.name || '').split('.').pop() || 'jpg').toLowerCase().replace(/[^a-z0-9]/g, '') || 'jpg';
+    const path = `${uid()}.${ext}`;
+    const res = await fetch(`${SUPABASE_URL}/storage/v1/object/event-images/${path}`, {
+      method: 'POST',
+      headers: { apikey: SUPABASE_KEY, Authorization: `Bearer ${token}`, 'Content-Type': file.type || 'application/octet-stream' },
+      body: file
+    });
+    if (!res.ok) {
+      let msg = `status ${res.status}`;
+      try { const d = await res.json(); msg = d.message || msg; } catch (err) { /* keep default */ }
+      throw new Error(msg);
+    }
+    return `${SUPABASE_URL}/storage/v1/object/public/event-images/${path}`;
+  }
+
+  // Asks the describe-event edge function (admins only) for a 2-sentence description.
+  async function suggestDescription(title, location) {
+    const token = await getAccessToken();
+    if (!token) throw new Error('please sign in again.');
+    const res = await fetch(`${SUPABASE_URL}/functions/v1/describe-event`, {
+      method: 'POST',
+      headers: { apikey: SUPABASE_KEY, Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title, location })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `status ${res.status}`);
+    return data.description;
+  }
+
+  async function suggestAndFill(btn) {
+    const form = btn.closest('form');
+    const title = form.querySelector('[name="title"]').value.trim();
+    const location = [form.querySelector('[name="venue"]').value, form.querySelector('[name="city"]').value]
+      .map((s) => s.trim()).filter(Boolean).join(', ');
+    const area = form.querySelector('[name="description"]');
+    if (!title) return inlineError(form, 'Enter a title first.');
+    const label = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = 'Thinking…';
+    try {
+      area.value = await suggestDescription(title, location);
+    } catch (err) {
+      inlineError(form, `AI suggestion failed: ${err.message}. You can write the description yourself.`);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = label;
+    }
+  }
+
   async function doLogin(form) {
     const fd = new FormData(form);
     const email = String(fd.get('email') || '').trim();
@@ -345,13 +398,13 @@
     const title = (f.title || '').trim();
     const venue = (f.venue || '').trim();
     const city = (f.city || '').trim();
-    const description = (f.description || '').trim();
+    let description = (f.description || '').trim();
     const category = f.category || CATEGORIES[0];
     const date = new Date(f.date);
     const price = round2(Number(f.price));
     const capacity = Math.floor(Number(f.capacity));
     const imageRaw = (f.image || '').trim();
-    const image = safeImage(imageRaw);
+    let image = safeImage(imageRaw);
 
     if (!title) return inlineError(form, 'Please enter a title.');
     if (!f.date || isNaN(date)) return inlineError(form, 'Please pick a valid date and time.');
@@ -369,6 +422,23 @@
       bundles = parseBundles(f.bundles, ev ? bundlesOf(ev) : [], capacity);
     } catch (err) {
       return inlineError(form, err.message);
+    }
+
+    if (f.imageFile instanceof File && f.imageFile.size > 0) {
+      try {
+        image = await uploadEventImage(f.imageFile);
+      } catch (err) {
+        return inlineError(form, `Image upload failed: ${err.message}`);
+      }
+    }
+
+    // New events without a description get one from the AI. If it fails, the event is still saved without one.
+    if (!ev && !description) {
+      try {
+        description = await suggestDescription(title, [venue, city].join(', '));
+      } catch (err) {
+        description = '';
+      }
     }
 
     const row = { title, category, date: date.toISOString(), venue, city, description, price, capacity, image };
@@ -711,8 +781,11 @@
               <div class="small muted">Format: Name | tickets | price. A bundle uses that many tickets from the total.</div></div>
             <div class="field"><label for="f-img">Image URL (optional)</label>
               <input id="f-img" name="image" placeholder="https://..." value="${esc(v.image)}" /></div>
+            <div class="field"><label for="f-img-file">Or upload an image</label>
+              <input id="f-img-file" type="file" name="imageFile" accept="image/jpeg,image/png,image/webp,image/gif" /></div>
             <div class="field"><label for="f-desc">Description</label>
-              <textarea id="f-desc" name="description" rows="5">${esc(v.description)}</textarea></div>
+              <textarea id="f-desc" name="description" rows="5">${esc(v.description)}</textarea>
+              <button type="button" class="btn btn-secondary btn-small" data-action="suggest-desc" style="margin-top:6px">Suggest with AI</button></div>
             <button class="btn" type="submit">${ev ? 'Save changes' : 'Create event'}</button>
             ${ev ? '<a class="btn btn-secondary" href="#/admin">Cancel</a>' : ''}
           </form>
@@ -812,6 +885,7 @@
       case 'remove': removeFromCart(id, bundle); break;
       case 'delete': deleteEvent(id); break;
       case 'signout': signOutAndGo(); break;
+      case 'suggest-desc': suggestAndFill(el); break;
     }
   });
 
