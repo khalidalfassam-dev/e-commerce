@@ -11,8 +11,10 @@ const CORS = {
 // Free models, tried in order. Free models are often rate-limited (429), so a fallback helps.
 const MODELS = [
   'google/gemma-4-26b-a4b-it:free',
+  'google/gemma-4-31b-it:free',
   'nvidia/nemotron-3.5-lightning:free',
   'z-ai/glm-5.3:free',
+  'meta/muse-ember-1.1:free',
 ];
 
 function json(body: unknown, status = 200): Response {
