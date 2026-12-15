@@ -8,7 +8,12 @@ const CORS = {
   'Access-Control-Allow-Methods': 'POST, OPTIONS',
 };
 
-const MODEL = 'google/gemma-4-26b-a4b-it:free';
+// Free models, tried in order. Free models are often rate-limited (429), so a fallback helps.
+const MODELS = [
+  'google/gemma-4-26b-a4b-it:free',
+  'nvidia/nemotron-3.5-lightning:free',
+  'z-ai/glm-5.3:free',
+];
 
 function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -44,30 +49,41 @@ Deno.serve(async (req) => {
     const key = Deno.env.get('OPENROUTER_API_KEY');
     if (!key) return json({ error: 'AI is not configured yet (missing OPENROUTER_API_KEY secret)' }, 500);
 
-    const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${key}`,
-        'Content-Type': 'application/json',
-        'X-Title': 'EventHub',
-      },
-      body: JSON.stringify({
-        model: MODEL,
-        max_tokens: 150,
-        messages: [
-          {
-            role: 'system',
-            content: 'You write short, friendly event descriptions for a ticketing website. Reply with exactly two sentences and nothing else.',
-          },
-          { role: 'user', content: `Event: ${title}\nLocation: ${location || 'not specified'}` },
-        ],
-      }),
-    });
-    if (!res.ok) return json({ error: `The AI service returned an error (${res.status})` }, 502);
+    let description = '';
+    let lastStatus = 0;
+    for (const model of MODELS) {
+      const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${key}`,
+          'Content-Type': 'application/json',
+          'X-Title': 'EventHub',
+        },
+        body: JSON.stringify({
+          model,
+          max_tokens: 150,
+          messages: [
+            {
+              role: 'system',
+              content: 'You write short, friendly event descriptions for a ticketing website. Reply with exactly two sentences and nothing else.',
+            },
+            { role: 'user', content: `Event: ${title}\nLocation: ${location || 'not specified'}` },
+          ],
+        }),
+      });
+      if (!res.ok) {
+        lastStatus = res.status;
+        continue; // try the next model
+      }
+      const data = await res.json();
+      description = String(data?.choices?.[0]?.message?.content ?? '').trim();
+      if (description) break;
+    }
 
-    const data = await res.json();
-    const description = String(data?.choices?.[0]?.message?.content ?? '').trim();
-    if (!description) return json({ error: 'The AI returned no text' }, 502);
+    if (!description) {
+      const reason = lastStatus ? `status ${lastStatus}` : 'an empty reply';
+      return json({ error: `The AI service is busy or unavailable (${reason}). Try again in a minute.` }, 502);
+    }
 
     return json({ description });
   } catch (err) {
