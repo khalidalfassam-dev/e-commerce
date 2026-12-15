@@ -8,7 +8,7 @@ const CORS = {
   'Access-Control-Allow-Methods': 'POST, OPTIONS',
 };
 
-const MODEL = 'meta-llama/llama-3.3-70b-instruct:free';
+const MODEL = 'google/gemma-4-26b-a4b-it:free';
 
 function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
