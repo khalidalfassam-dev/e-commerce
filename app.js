@@ -151,13 +151,13 @@
   }
 
   // Asks the describe-event edge function (admins only) for a 2-sentence description.
-  async function suggestDescription(title, location) {
+  async function suggestDescription(title) {
     const token = await getAccessToken();
     if (!token) throw new Error('please sign in again.');
     const res = await fetch(`${SUPABASE_URL}/functions/v1/describe-event`, {
       method: 'POST',
       headers: { apikey: SUPABASE_KEY, Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ title, location })
+      body: JSON.stringify({ title })
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || `status ${res.status}`);
@@ -167,15 +167,13 @@
   async function suggestAndFill(btn) {
     const form = btn.closest('form');
     const title = form.querySelector('[name="title"]').value.trim();
-    const location = [form.querySelector('[name="venue"]').value, form.querySelector('[name="city"]').value]
-      .map((s) => s.trim()).filter(Boolean).join(', ');
     const area = form.querySelector('[name="description"]');
     if (!title) return inlineError(form, 'Enter a title first.');
     const label = btn.textContent;
     btn.disabled = true;
     btn.textContent = 'Thinking…';
     try {
-      area.value = await suggestDescription(title, location);
+      area.value = await suggestDescription(title);
     } catch (err) {
       inlineError(form, `AI suggestion failed: ${err.message}. You can write the description yourself.`);
     } finally {
@@ -435,7 +433,7 @@
     // New events without a description get one from the AI. If it fails, the event is still saved without one.
     if (!ev && !description) {
       try {
-        description = await suggestDescription(title, [venue, city].join(', '));
+        description = await suggestDescription(title);
       } catch (err) {
         description = '';
       }

@@ -43,7 +43,6 @@ Deno.serve(async (req) => {
 
     const body = await req.json().catch(() => ({}));
     const title = typeof body.title === 'string' ? body.title.trim().slice(0, 200) : '';
-    const location = typeof body.location === 'string' ? body.location.trim().slice(0, 200) : '';
     if (!title) return json({ error: 'A title is required' }, 400);
 
     const key = Deno.env.get('OPENROUTER_API_KEY');
@@ -67,7 +66,7 @@ Deno.serve(async (req) => {
               role: 'system',
               content: 'You write short, friendly event descriptions for a ticketing website. Reply with exactly two sentences and nothing else.',
             },
-            { role: 'user', content: `Event: ${title}\nLocation: ${location || 'not specified'}` },
+            { role: 'user', content: `Event title: ${title}` },
           ],
         }),
       });
