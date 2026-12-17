@@ -25,7 +25,9 @@
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
   const safeImage = (url) => (/^https?:\/\/[^"'()\s<>]+$/.test(url || '') ? url : '');
-  const imgStyle = (ev) => (ev.image ? `background-image:url("${ev.image}")` : '');
+  // Single quotes: this goes inside a double-quoted style="..." attribute. safeImage() and
+  // uploaded links never contain a single quote.
+  const imgStyle = (ev) => (ev.image ? `background-image:url('${ev.image}')` : '');
   const remaining = (ev) => Math.max(0, ev.capacity - ev.sold);
   const round2 = (n) => Math.round(n * 100) / 100;
   const bundlesOf = (ev) => (Array.isArray(ev.bundles) ? ev.bundles : []);
@@ -222,7 +224,7 @@
       price: Number(r.price),
       capacity: r.capacity,
       sold: r.sold,
-      image: r.image || '',
+      image: r.banner_url || r.image || '',
       bundles: (r.ticket_bundles || [])
         .slice()
         .sort((a, b) => a.position - b.position)
@@ -439,7 +441,8 @@
       }
     }
 
-    const row = { title, category, date: date.toISOString(), venue, city, description, price, capacity, image };
+    // The link is kept in banner_url (and in image, for older code that reads it).
+    const row = { title, category, date: date.toISOString(), venue, city, description, price, capacity, image, banner_url: image || null };
     try {
       let id = ev ? ev.id : null;
       if (ev) {
@@ -891,7 +894,18 @@
     e.preventDefault();
     const form = e.target;
     if (form.dataset.form === 'checkout') placeOrder(form);
-    else if (form.dataset.form === 'event') saveEventFromForm(form);
+    else if (form.dataset.form === 'event') {
+      // Saving can take a few seconds (image upload, AI description). Ignore repeat clicks meanwhile.
+      if (form.dataset.busy) return;
+      form.dataset.busy = '1';
+      const btn = form.querySelector('button[type="submit"]');
+      const label = btn ? btn.textContent : '';
+      if (btn) { btn.disabled = true; btn.textContent = 'Saving…'; }
+      saveEventFromForm(form).finally(() => {
+        delete form.dataset.busy;
+        if (btn && btn.isConnected) { btn.disabled = false; btn.textContent = label; }
+      });
+    }
     else if (form.dataset.form === 'login') doLogin(form);
   });
 
