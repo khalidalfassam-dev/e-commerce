@@ -155,3 +155,8 @@ td.actions .btn { margin-right: 6px; }
 .ai-status.thinking { animation: ai-pulse 1.2s ease-in-out infinite; }
 @keyframes ai-pulse { 50% { opacity: 0.45; } }
 @media (prefers-reduced-motion: reduce) { .ai-status.thinking { animation: none; } }
+
+/* Sign in / sign up */
+.auth-panel { max-width: 420px; margin: 0 auto; }
+.nav .account-name { opacity: 0.85; font-style: italic; }
+[hidden] { display: none !important; }

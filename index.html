@@ -13,7 +13,8 @@
       <nav class="nav">
         <a href="#/">Browse</a>
         <a href="#/orders">My Tickets</a>
-        <a href="#/admin">Manage Events</a>
+        <a href="#/admin" id="admin-link" hidden>Manage Events</a>
+        <a href="#/login" id="account-name" class="account-name" hidden></a>
         <a href="#/login" id="auth-link">Sign in</a>
         <a href="#/cart" class="cart-link">Cart <span id="cart-count" class="badge">0</span></a>
       </nav>
@@ -24,7 +25,7 @@
 
   <footer class="site-footer">
     <div class="container">
-      <p>EventHub &middot; Demo storefront. Events and orders are stored in Supabase; your cart and order history are kept in this browser.</p>
+      <p>EventHub &middot; Demo storefront. Events, accounts and orders are stored in Supabase; your cart is kept in this browser.</p>
     </div>
   </footer>
 

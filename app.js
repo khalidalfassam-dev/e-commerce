@@ -1,7 +1,8 @@
 /* EventHub - event ticket storefront backed by Supabase.
  *   Events and bundles: read and edited through the Supabase REST API.
  *   Orders: created by the place_order() database function (prices and stock checked on the server).
- *   Local browser storage keeps only the cart and this browser's order history.
+ *   Customers sign up / sign in with Supabase Auth; buying needs an account, and orders belong to it.
+ *   Local browser storage keeps only the cart and the sign-in session.
  */
 (function () {
   'use strict';
@@ -9,9 +10,10 @@
   const SUPABASE_URL = 'https://vyjwibcjrsaeoldueukg.supabase.co';
   const SUPABASE_KEY = 'sb_publishable_xe-2dxPzevwbfwIdmDmHhQ_v5c0oxe6';
 
-  const KEYS = { cart: 'eh_cart', orders: 'eh_orders' };
+  const KEYS = { cart: 'eh_cart' };
   const SESSION_KEY = 'eh_session';
-  let session = read(SESSION_KEY, null); // { access_token, refresh_token, expires_at, email }
+  let session = read(SESSION_KEY, null); // { access_token, refresh_token, expires_at, email, name, is_admin }
+  let afterLogin = null; // where to go after signing in (e.g. back to checkout)
   const CATEGORIES = ['Music', 'Sports', 'Tech', 'Arts', 'Food & Drink', 'Business', 'Community'];
   const MAX_PER_ORDER = 10; // max tickets (not packs) per event in one order
 
@@ -72,11 +74,14 @@
 
   /* ---------- auth (Supabase Auth, email + password) ---------- */
   function saveSession(data) {
+    const user = data.user || {};
     session = {
       access_token: data.access_token,
       refresh_token: data.refresh_token,
       expires_at: Math.floor(Date.now() / 1000) + (data.expires_in || 3600),
-      email: (data.user && data.user.email) || ''
+      email: user.email || (session && session.email) || '',
+      name: (user.user_metadata && user.user_metadata.full_name) || (session && session.name) || '',
+      is_admin: !!(session && session.is_admin) // only shows/hides the menu link; the database enforces admin rights
     };
     write(SESSION_KEY, session);
   }
@@ -105,12 +110,60 @@
   }
 
   async function signIn(email, password) {
+    session = null;
     const data = await request(`${SUPABASE_URL}/auth/v1/token?grant_type=password`, {
       method: 'POST',
       body: { email, password },
       anonymous: true
     });
     saveSession(data);
+    session.is_admin = await checkAdmin();
+    write(SESSION_KEY, session);
+  }
+
+  // Creates a customer account. Returns true if signed in right away,
+  // false if Supabase sent a confirmation email first.
+  async function signUp(name, email, password) {
+    session = null;
+    const back = encodeURIComponent(location.origin + location.pathname);
+    const data = await request(`${SUPABASE_URL}/auth/v1/signup?redirect_to=${back}`, {
+      method: 'POST',
+      body: { email, password, data: { full_name: name } },
+      anonymous: true
+    });
+    if (!data || !data.access_token) return false;
+    saveSession(data);
+    return true;
+  }
+
+  // After clicking the email confirmation link, Supabase returns to the site with the session in the URL.
+  function takeSessionFromUrl() {
+    const h = location.hash;
+    if (!h.includes('access_token=')) {
+      if (h.includes('error_description=')) {
+        const p = new URLSearchParams(h.slice(1));
+        flashMsg('error', p.get('error_description') || 'That link did not work.');
+        history.replaceState(null, '', location.pathname + '#/login');
+      }
+      return;
+    }
+    const p = new URLSearchParams(h.slice(1));
+    const token = p.get('access_token');
+    let email = '';
+    let name = '';
+    try {
+      const claims = JSON.parse(atob(token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')));
+      email = claims.email || '';
+      name = (claims.user_metadata && claims.user_metadata.full_name) || '';
+    } catch (err) { /* keep going without them */ }
+    saveSession({
+      access_token: token,
+      refresh_token: p.get('refresh_token'),
+      expires_in: Number(p.get('expires_in')) || 3600,
+      user: { email, user_metadata: { full_name: name } }
+    });
+    flashMsg('success', 'Your email is confirmed and you are signed in.');
+    history.replaceState(null, '', location.pathname + '#/');
   }
 
   async function signOutAndGo() {
@@ -214,20 +267,57 @@
     if (btn) btn.disabled = true;
     try {
       await signIn(email, password);
-      flashMsg('success', 'Signed in.');
-      location.hash = '#/admin';
+      flashMsg('success', `Signed in as ${session.email}.`);
+      location.hash = afterLogin || (session.is_admin ? '#/admin' : '#/');
+      afterLogin = null;
       await render();
     } catch (err) {
       if (btn) btn.disabled = false;
-      inlineError(form, `Sign-in failed: ${err.message || 'check your email and password.'}`);
+      const msg = /confirm/i.test(err.message) ? 'please confirm your email first (check your inbox).' : err.message || 'check your email and password.';
+      inlineError(form, `Sign-in failed: ${msg}`);
+    }
+  }
+
+  async function doSignup(form) {
+    const fd = new FormData(form);
+    const name = String(fd.get('name') || '').trim();
+    const email = String(fd.get('email') || '').trim();
+    const password = String(fd.get('password') || '');
+    if (!name) return inlineError(form, 'Please enter your name.');
+    if (password.length < 6) return inlineError(form, 'Use a password with at least 6 characters.');
+    if (password !== String(fd.get('password2') || '')) return inlineError(form, 'The two passwords do not match.');
+    const btn = form.querySelector('button[type="submit"]');
+    if (btn) btn.disabled = true;
+    try {
+      const signedIn = await signUp(name, email, password);
+      if (signedIn) {
+        flashMsg('success', `Welcome, ${name}! Your account is ready.`);
+        location.hash = afterLogin || '#/';
+        afterLogin = null;
+      } else {
+        flashMsg('success', `Almost done: we sent a confirmation link to ${email}. Click it, then sign in.`);
+        location.hash = '#/login';
+      }
+      await render();
+    } catch (err) {
+      if (btn) btn.disabled = false;
+      inlineError(form, `Sign-up failed: ${err.message}`);
     }
   }
 
   function updateAuthLink() {
     const link = $('#auth-link');
-    if (!link) return;
-    link.textContent = session ? 'Sign out' : 'Sign in';
-    link.setAttribute('href', session ? '#/' : '#/login');
+    if (link) {
+      link.textContent = session ? 'Sign out' : 'Sign in';
+      link.setAttribute('href', session ? '#/' : '#/login');
+    }
+    const admin = $('#admin-link');
+    if (admin) admin.hidden = !(session && session.is_admin);
+    const who = $('#account-name');
+    if (who) {
+      who.hidden = !session;
+      who.textContent = session ? (session.name || session.email) : '';
+    }
   }
 
   /* ---------- data layer ---------- */
@@ -264,7 +354,20 @@
   function getCart() { const c = read(KEYS.cart, []); return Array.isArray(c) ? c : []; }
   function saveCart(cart) { write(KEYS.cart, cart); updateCartBadge(); }
 
-  function getOrders() { const o = read(KEYS.orders, []); return Array.isArray(o) ? o : []; }
+  // The signed-in customer's orders. Row-level security returns only their own.
+  async function loadMyOrders() {
+    const rows = await api('orders?select=id,created_at,buyer_name,buyer_email,total,order_items(id,title,date,venue,label,qty,unit_price,line_total)&order=created_at.desc&order_items.order=id.asc');
+    return rows.map((o) => ({
+      id: o.id,
+      createdAt: o.created_at,
+      total: Number(o.total),
+      buyer: { name: o.buyer_name, email: o.buyer_email },
+      items: (o.order_items || []).map((i) => ({
+        title: i.title, date: i.date, venue: i.venue, label: i.label, qty: i.qty,
+        unitPrice: Number(i.unit_price), lineTotal: Number(i.line_total)
+      }))
+    }));
+  }
 
   /* ---------- flash messages ---------- */
   let flash = null;
@@ -379,12 +482,18 @@
     const items = validCart().map((l) => ({ event_id: l.eventId, bundle_id: l.bundleId || null, qty: l.qty }));
     if (!items.length) return inlineError(form, 'Your cart is empty.');
 
+    if (!(await getAccessToken())) {
+      afterLogin = '#/checkout';
+      flashMsg('info', 'Your session ended. Please sign in again to finish your order.');
+      location.hash = '#/login';
+      return render();
+    }
+
     const submit = form.querySelector('button[type="submit"]');
     if (submit) submit.disabled = true;
     try {
-      // The database checks prices and availability and records the order.
+      // The database checks prices and availability and records the order under this account.
       const order = await rpc('place_order', { p_name: name, p_email: email, p_items: items });
-      write(KEYS.orders, [order, ...getOrders()]);
       saveCart([]);
       flashMsg('success', `Order ${order.id} placed. Your tickets are listed below.`);
       location.hash = '#/orders';
@@ -676,13 +785,14 @@
       <div class="cart-layout">
         <form class="panel" data-form="checkout">
           <h2>Your details</h2>
+          <p class="small muted">Signed in as ${esc(session.email)}. This order will be saved to your account.</p>
           <div class="field">
             <label for="name">Full name</label>
-            <input id="name" name="name" required autocomplete="name" />
+            <input id="name" name="name" required autocomplete="name" value="${esc(session.name)}" />
           </div>
           <div class="field">
             <label for="email">Email for your tickets</label>
-            <input id="email" name="email" type="email" required autocomplete="email" />
+            <input id="email" name="email" type="email" required autocomplete="email" value="${esc(session.email)}" />
           </div>
           <p class="small muted">Demo checkout: no payment is taken. Ticket counts are updated in the Supabase database.</p>
           <button class="btn" type="submit">Place order</button>
@@ -696,14 +806,16 @@
       </div>`;
   }
 
-  function viewOrders() {
-    const orders = getOrders();
+  function viewOrders(orders, loadError) {
+    if (loadError) {
+      return `<div class="notice error">Could not load your tickets: ${esc(loadError)}</div>`;
+    }
     if (!orders.length) {
-      return '<div class="empty"><h2>No tickets yet</h2><p>Tickets you buy in this browser will show up here.</p><p><a class="btn" href="#/">Browse events</a></p></div>';
+      return '<div class="empty"><h2>No tickets yet</h2><p>Tickets you buy with this account will show up here.</p><p><a class="btn" href="#/">Browse events</a></p></div>';
     }
     return `
       <h1>My tickets</h1>
-      <p class="muted">Orders placed from this browser.</p>
+      <p class="muted">Orders on your account (${esc(session.email)}), on any device.</p>
       ${orders.map((o) => `
         <div class="panel" style="margin-bottom:16px">
           <div class="section-head">
@@ -721,18 +833,21 @@
         </div>`).join('')}`;
   }
 
+  function viewSignedIn() {
+    return `<div class="panel auth-panel">
+      <h1>Signed in</h1>
+      <p class="muted">${esc(session.name ? `${session.name} · ` : '')}${esc(session.email)}</p>
+      <p><a class="btn" href="#/orders">My tickets</a>
+      ${session.is_admin ? '<a class="btn btn-secondary" href="#/admin">Manage events</a>' : ''}
+      <button class="btn btn-secondary" data-action="signout">Sign out</button></p>
+    </div>`;
+  }
+
   function viewLogin() {
-    if (session) {
-      return `<div class="panel" style="max-width:420px;margin:0 auto">
-        <h1>Signed in</h1>
-        <p class="muted">${esc(session.email)}</p>
-        <p><a class="btn" href="#/admin">Manage events</a>
-        <button class="btn btn-secondary" data-action="signout">Sign out</button></p>
-      </div>`;
-    }
-    return `<div class="panel" style="max-width:420px;margin:0 auto">
-      <h1>Admin sign in</h1>
-      <p class="muted">Only event managers can sign in here.</p>
+    if (session) return viewSignedIn();
+    return `<div class="panel auth-panel">
+      <h1>Sign in</h1>
+      <p class="muted">Sign in to buy tickets and see them on any device.</p>
       <form data-form="login">
         <div class="field"><label for="login-email">Email</label>
           <input id="login-email" name="email" type="email" required autocomplete="username" /></div>
@@ -740,6 +855,27 @@
           <input id="login-password" name="password" type="password" required autocomplete="current-password" /></div>
         <button class="btn btn-block" type="submit">Sign in</button>
       </form>
+      <p class="small muted" style="margin-top:16px">New to EventHub? <a href="#/signup">Create an account</a></p>
+    </div>`;
+  }
+
+  function viewSignup() {
+    if (session) return viewSignedIn();
+    return `<div class="panel auth-panel">
+      <h1>Create an account</h1>
+      <p class="muted">You need an account to buy tickets.</p>
+      <form data-form="signup">
+        <div class="field"><label for="su-name">Full name</label>
+          <input id="su-name" name="name" required autocomplete="name" /></div>
+        <div class="field"><label for="su-email">Email</label>
+          <input id="su-email" name="email" type="email" required autocomplete="email" /></div>
+        <div class="field"><label for="su-password">Password (at least 6 characters)</label>
+          <input id="su-password" name="password" type="password" required minlength="6" autocomplete="new-password" /></div>
+        <div class="field"><label for="su-password2">Repeat password</label>
+          <input id="su-password2" name="password2" type="password" required minlength="6" autocomplete="new-password" /></div>
+        <button class="btn btn-block" type="submit">Create account</button>
+      </form>
+      <p class="small muted" style="margin-top:16px">Already have an account? <a href="#/login">Sign in</a></p>
     </div>`;
   }
 
@@ -835,6 +971,7 @@
       case 'checkout': return { name: 'checkout' };
       case 'orders': return { name: 'orders' };
       case 'login': return { name: 'login' };
+      case 'signup': return { name: 'signup' };
       case 'admin': return { name: 'admin', id: parts[1] || null };
       default: return { name: 'home' };
     }
@@ -858,7 +995,23 @@
     if (ticket !== rendering) return; // a newer render has started
 
     const r = route();
+    // Pages that need an account send signed-out visitors to sign in, then bring them back.
+    if (!session && (r.name === 'checkout' || r.name === 'orders')) {
+      afterLogin = location.hash;
+      flashMsg('info', r.name === 'checkout' ? 'Please sign in or create an account to buy tickets.' : 'Please sign in to see your tickets.');
+      location.hash = '#/login';
+      return; // the hashchange renders the sign-in page
+    }
     const isAdmin = r.name === 'admin' && session ? await checkAdmin() : false;
+    if (r.name === 'admin' && session && session.is_admin !== isAdmin) {
+      session.is_admin = isAdmin;
+      write(SESSION_KEY, session);
+    }
+    let orders = [];
+    let ordersError = null;
+    if (r.name === 'orders') {
+      try { orders = await loadMyOrders(); } catch (err) { ordersError = err.message; }
+    }
     if (ticket !== rendering) return;
 
     let html;
@@ -866,11 +1019,13 @@
       case 'event': html = viewEvent(r.id); break;
       case 'cart': html = viewCart(); break;
       case 'checkout': html = viewCheckout(); break;
-      case 'orders': html = viewOrders(); break;
+      case 'orders': html = viewOrders(orders, ordersError); break;
       case 'login': html = viewLogin(); break;
+      case 'signup': html = viewSignup(); break;
       case 'admin':
         if (!session) {
           flashMsg('info', 'Please sign in to manage events.');
+          afterLogin = location.hash;
           html = viewLogin();
         } else if (!isAdmin) {
           html = viewNoAccess();
@@ -929,6 +1084,7 @@
       });
     }
     else if (form.dataset.form === 'login') doLogin(form);
+    else if (form.dataset.form === 'signup') doSignup(form);
   });
 
   app.addEventListener('input', (e) => {
@@ -964,7 +1120,18 @@
     signOutAndGo();
   });
 
-  window.addEventListener('hashchange', render);
+  window.addEventListener('hashchange', () => {
+    takeSessionFromUrl();
+    render();
+  });
 
-  render();
+  (async function start() {
+    takeSessionFromUrl();
+    // Sessions saved before the menu tracked admin status: look it up once.
+    if (session && session.is_admin === undefined) {
+      session.is_admin = await checkAdmin();
+      if (session) write(SESSION_KEY, session);
+    }
+    render();
+  })();
 })();
