@@ -160,3 +160,13 @@ td.actions .btn { margin-right: 6px; }
 .auth-panel { max-width: 420px; margin: 0 auto; }
 .nav .account-name { opacity: 0.85; font-style: italic; }
 [hidden] { display: none !important; }
+
+/* Admin tabs and orders page */
+.tabs { display: flex; gap: 4px; border-bottom: 1px solid #e4e0ee; margin-bottom: 20px; }
+.tabs .tab { padding: 10px 16px; text-decoration: none; color: inherit; border-bottom: 3px solid transparent; font-weight: 600; opacity: 0.7; }
+.tabs .tab.active { border-bottom-color: currentColor; opacity: 1; }
+.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; margin-bottom: 20px; }
+.stat { padding: 16px; }
+.stat-value { font-size: 1.5rem; font-weight: 700; }
+.tag-guest, .tag-account { display: inline-block; margin-top: 4px; font-size: 0.75rem; }
+#order-search { max-width: 320px; }

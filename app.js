@@ -14,6 +14,7 @@
   const SESSION_KEY = 'eh_session';
   let session = read(SESSION_KEY, null); // { access_token, refresh_token, expires_at, email, name, is_admin }
   let afterLogin = null; // where to go after signing in (e.g. back to checkout)
+  let lastGuestOrder = null; // { id, total, email } shown on the guest thank-you page
   const CATEGORIES = ['Music', 'Sports', 'Tech', 'Arts', 'Food & Drink', 'Business', 'Community'];
   const MAX_PER_ORDER = 10; // max tickets (not packs) per event in one order
 
@@ -354,19 +355,45 @@
   function getCart() { const c = read(KEYS.cart, []); return Array.isArray(c) ? c : []; }
   function saveCart(cart) { write(KEYS.cart, cart); updateCartBadge(); }
 
-  // The signed-in customer's orders. Row-level security returns only their own.
-  async function loadMyOrders() {
-    const rows = await api('orders?select=id,created_at,buyer_name,buyer_email,total,order_items(id,title,date,venue,label,qty,unit_price,line_total)&order=created_at.desc&order_items.order=id.asc');
-    return rows.map((o) => ({
+  // The signed-in user's id, read from their access token.
+  function currentUserId() {
+    try {
+      const part = session.access_token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+      return JSON.parse(atob(part)).sub || '';
+    } catch (err) {
+      return '';
+    }
+  }
+
+  const ORDER_SELECT = 'id,created_at,buyer_name,buyer_email,total,user_id,order_items(id,event_id,title,date,venue,label,tickets,qty,unit_price,line_total)';
+  function toOrder(o) {
+    return {
       id: o.id,
       createdAt: o.created_at,
       total: Number(o.total),
+      isGuest: !o.user_id,
       buyer: { name: o.buyer_name, email: o.buyer_email },
       items: (o.order_items || []).map((i) => ({
-        title: i.title, date: i.date, venue: i.venue, label: i.label, qty: i.qty,
-        unitPrice: Number(i.unit_price), lineTotal: Number(i.line_total)
+        eventId: i.event_id, title: i.title, date: i.date, venue: i.venue, label: i.label,
+        tickets: i.tickets, qty: i.qty, unitPrice: Number(i.unit_price), lineTotal: Number(i.line_total)
       }))
-    }));
+    };
+  }
+
+  // The signed-in customer's own orders. (Admins may read every order, so filter by account explicitly.)
+  async function loadMyOrders() {
+    await getAccessToken();
+    // Guest orders placed with this account's confirmed email are linked to it first.
+    try { await rpc('claim_guest_orders', {}); } catch (err) { /* still show what is linked */ }
+    const uid = currentUserId();
+    const rows = await api(`orders?select=${ORDER_SELECT}&user_id=eq.${encodeURIComponent(uid)}&order=created_at.desc&order_items.order=id.asc`);
+    return rows.map(toOrder);
+  }
+
+  // Every order, for the admin Orders page. Row-level security allows this only for admins.
+  async function loadAllOrders() {
+    const rows = await api(`orders?select=${ORDER_SELECT}&order=created_at.desc&order_items.order=id.asc&limit=1000`);
+    return rows.map(toOrder);
   }
 
   /* ---------- flash messages ---------- */
@@ -482,21 +509,22 @@
     const items = validCart().map((l) => ({ event_id: l.eventId, bundle_id: l.bundleId || null, qty: l.qty }));
     if (!items.length) return inlineError(form, 'Your cart is empty.');
 
-    if (!(await getAccessToken())) {
-      afterLogin = '#/checkout';
-      flashMsg('info', 'Your session ended. Please sign in again to finish your order.');
-      location.hash = '#/login';
-      return render();
-    }
+    // Signed in: the order is saved to the account. Signed out: it is a guest order.
+    const isGuest = !(await getAccessToken());
 
     const submit = form.querySelector('button[type="submit"]');
     if (submit) submit.disabled = true;
     try {
-      // The database checks prices and availability and records the order under this account.
+      // The database checks prices and availability and records the order.
       const order = await rpc('place_order', { p_name: name, p_email: email, p_items: items });
       saveCart([]);
-      flashMsg('success', `Order ${order.id} placed. Your tickets are listed below.`);
-      location.hash = '#/orders';
+      if (isGuest) {
+        lastGuestOrder = { id: order.id, total: Number(order.total), email };
+        location.hash = '#/thanks';
+      } else {
+        flashMsg('success', `Order ${order.id} placed. Your tickets are listed below.`);
+        location.hash = '#/orders';
+      }
       await render();
     } catch (err) {
       if (submit) submit.disabled = false;
@@ -785,14 +813,19 @@
       <div class="cart-layout">
         <form class="panel" data-form="checkout">
           <h2>Your details</h2>
-          <p class="small muted">Signed in as ${esc(session.email)}. This order will be saved to your account.</p>
+          ${session
+            ? `<p class="small muted">Signed in as ${esc(session.email)}. This order will be saved to your account.</p>`
+            : `<div class="notice info">Checking out as a guest.
+                <a href="#/login" data-action="login-for-checkout">Sign in</a> or
+                <a href="#/signup" data-action="login-for-checkout">create an account</a> to keep your tickets in My Tickets.
+                You can also create an account later with the same email.</div>`}
           <div class="field">
             <label for="name">Full name</label>
-            <input id="name" name="name" required autocomplete="name" value="${esc(session.name)}" />
+            <input id="name" name="name" required autocomplete="name" value="${esc(session ? session.name : '')}" />
           </div>
           <div class="field">
             <label for="email">Email for your tickets</label>
-            <input id="email" name="email" type="email" required autocomplete="email" value="${esc(session.email)}" />
+            <input id="email" name="email" type="email" required autocomplete="email" value="${esc(session ? session.email : '')}" />
           </div>
           <p class="small muted">Demo checkout: no payment is taken. Ticket counts are updated in the Supabase database.</p>
           <button class="btn" type="submit">Place order</button>
@@ -859,6 +892,19 @@
     </div>`;
   }
 
+  function viewThanks() {
+    if (!lastGuestOrder) return '<div class="empty"><h2>Thanks!</h2><p><a class="btn" href="#/">Browse events</a></p></div>';
+    const o = lastGuestOrder;
+    return `<div class="panel auth-panel">
+      <h1>Order placed 🎉</h1>
+      <p>Order <strong>${esc(o.id)}</strong> &middot; ${money(o.total)}</p>
+      <p class="muted">Keep this order number. To see your tickets any time, create an account with
+        <strong>${esc(o.email)}</strong>. This order will be added to it once you confirm your email.</p>
+      <p><a class="btn" href="#/signup">Create an account</a>
+      <a class="btn btn-secondary" href="#/">Keep browsing</a></p>
+    </div>`;
+  }
+
   function viewSignup() {
     if (session) return viewSignedIn();
     return `<div class="panel auth-panel">
@@ -868,7 +914,7 @@
         <div class="field"><label for="su-name">Full name</label>
           <input id="su-name" name="name" required autocomplete="name" /></div>
         <div class="field"><label for="su-email">Email</label>
-          <input id="su-email" name="email" type="email" required autocomplete="email" /></div>
+          <input id="su-email" name="email" type="email" required autocomplete="email" value="${esc(lastGuestOrder ? lastGuestOrder.email : '')}" /></div>
         <div class="field"><label for="su-password">Password (at least 6 characters)</label>
           <input id="su-password" name="password" type="password" required minlength="6" autocomplete="new-password" /></div>
         <div class="field"><label for="su-password2">Repeat password</label>
@@ -887,6 +933,60 @@
 
   function bundlesText(ev) {
     return bundlesOf(ev).map((b) => `${b.name} | ${b.tickets} | ${b.price}`).join('\n');
+  }
+
+  function adminTabs(active) {
+    const tab = (id, href, label) => `<a class="tab${active === id ? ' active' : ''}" href="${href}"${active === id ? ' aria-current="page"' : ''}>${label}</a>`;
+    return `<nav class="tabs" aria-label="Admin">${tab('events', '#/admin', 'Events')}${tab('orders', '#/admin/orders', 'Orders')}</nav>`;
+  }
+
+  // Admin Orders page: totals, a search box and every order.
+  const adminOrders = { list: [], q: '' };
+
+  function orderMatches(o, q) {
+    if (!q) return true;
+    const hay = [o.id, o.buyer.name, o.buyer.email, ...o.items.map((i) => i.title)].join(' ').toLowerCase();
+    return hay.includes(q.toLowerCase());
+  }
+
+  function adminOrderRows() {
+    const list = adminOrders.list.filter((o) => orderMatches(o, adminOrders.q));
+    if (!list.length) {
+      return `<tr><td colspan="5" class="muted">${adminOrders.list.length ? 'No orders match your search.' : 'No orders yet.'}</td></tr>`;
+    }
+    return list.map((o) => `
+      <tr>
+        <td><strong>${esc(o.id)}</strong><div class="small muted">${esc(fmtDate(o.createdAt))}</div></td>
+        <td>${esc(o.buyer.name)}<div class="small muted">${esc(o.buyer.email)}</div>
+          <span class="tag ${o.isGuest ? 'tag-guest' : 'tag-account'}">${o.isGuest ? 'Guest' : 'Account'}</span></td>
+        <td>${o.items.map((i) => `<div>${esc(i.title)} <span class="small muted">&middot; ${esc(i.label || 'Single ticket')} &times; ${i.qty}</span></div>`).join('')}</td>
+        <td>${o.items.reduce((s, i) => s + (i.tickets || 1) * i.qty, 0)}</td>
+        <td><strong>${money(o.total)}</strong></td>
+      </tr>`).join('');
+  }
+
+  function viewAdminOrders(loadError) {
+    if (loadError) return `${adminTabs('orders')}<div class="notice error">Could not load orders: ${esc(loadError)}</div>`;
+    const list = adminOrders.list;
+    const revenue = round2(list.reduce((s, o) => s + o.total, 0));
+    const tickets = list.reduce((s, o) => s + o.items.reduce((t, i) => t + (i.tickets || 1) * i.qty, 0), 0);
+    const guests = list.filter((o) => o.isGuest).length;
+    return `
+      ${adminTabs('orders')}
+      <div class="stats">
+        <div class="stat panel"><div class="stat-value">${list.length}</div><div class="small muted">Orders</div></div>
+        <div class="stat panel"><div class="stat-value">${tickets}</div><div class="small muted">Tickets sold</div></div>
+        <div class="stat panel"><div class="stat-value">${money(revenue)}</div><div class="small muted">Revenue</div></div>
+        <div class="stat panel"><div class="stat-value">${list.length - guests} / ${guests}</div><div class="small muted">Account / guest orders</div></div>
+      </div>
+      <div class="section-head">
+        <h2>All orders</h2>
+        <input id="order-search" type="search" placeholder="Search order, buyer, email or event" aria-label="Search orders" value="${esc(adminOrders.q)}" />
+      </div>
+      <table>
+        <thead><tr><th>Order</th><th>Buyer</th><th>Items</th><th>Tickets</th><th>Total</th></tr></thead>
+        <tbody id="order-rows">${adminOrderRows()}</tbody>
+      </table>`;
   }
 
   function viewAdmin(editId) {
@@ -909,6 +1009,7 @@
       : '<tr><td colspan="4" class="muted">No events yet.</td></tr>';
 
     return `
+      ${adminTabs('events')}
       <div class="admin-layout">
         <div class="panel">
           <h2>${ev ? 'Edit event' : 'Create event'}</h2>
@@ -972,7 +1073,10 @@
       case 'orders': return { name: 'orders' };
       case 'login': return { name: 'login' };
       case 'signup': return { name: 'signup' };
-      case 'admin': return { name: 'admin', id: parts[1] || null };
+      case 'thanks': return { name: 'thanks' };
+      case 'admin':
+        if (parts[1] === 'orders') return { name: 'admin', tab: 'orders' };
+        return { name: 'admin', tab: 'events', id: parts[1] || null };
       default: return { name: 'home' };
     }
   }
@@ -996,9 +1100,9 @@
 
     const r = route();
     // Pages that need an account send signed-out visitors to sign in, then bring them back.
-    if (!session && (r.name === 'checkout' || r.name === 'orders')) {
+    if (!session && r.name === 'orders') {
       afterLogin = location.hash;
-      flashMsg('info', r.name === 'checkout' ? 'Please sign in or create an account to buy tickets.' : 'Please sign in to see your tickets.');
+      flashMsg('info', 'Please sign in to see your tickets. Guest orders appear here once you sign in with the same email.');
       location.hash = '#/login';
       return; // the hashchange renders the sign-in page
     }
@@ -1012,6 +1116,10 @@
     if (r.name === 'orders') {
       try { orders = await loadMyOrders(); } catch (err) { ordersError = err.message; }
     }
+    let adminOrdersError = null;
+    if (r.name === 'admin' && r.tab === 'orders' && isAdmin) {
+      try { adminOrders.list = await loadAllOrders(); } catch (err) { adminOrdersError = err.message; }
+    }
     if (ticket !== rendering) return;
 
     let html;
@@ -1022,6 +1130,7 @@
       case 'orders': html = viewOrders(orders, ordersError); break;
       case 'login': html = viewLogin(); break;
       case 'signup': html = viewSignup(); break;
+      case 'thanks': html = viewThanks(); break;
       case 'admin':
         if (!session) {
           flashMsg('info', 'Please sign in to manage events.');
@@ -1029,6 +1138,8 @@
           html = viewLogin();
         } else if (!isAdmin) {
           html = viewNoAccess();
+        } else if (r.tab === 'orders') {
+          html = viewAdminOrders(adminOrdersError);
         } else {
           html = viewAdmin(r.id);
         }
@@ -1064,6 +1175,7 @@
       case 'remove': removeFromCart(id, bundle); break;
       case 'delete': deleteEvent(id); break;
       case 'signout': signOutAndGo(); break;
+      case 'login-for-checkout': afterLogin = '#/checkout'; break; // the link itself opens sign in / sign up
     }
   });
 
@@ -1100,6 +1212,10 @@
       const unit = findUnit(ev, t.value || null);
       const qty = $('#qty');
       if (ev && unit && qty) qty.innerHTML = qtyOptions(ev, getCart(), unit);
+    } else if (t.id === 'order-search') {
+      adminOrders.q = t.value;
+      const rows = $('#order-rows');
+      if (rows) rows.innerHTML = adminOrderRows();
     } else if (t.id === 'f-desc') {
       // Text the admin writes is theirs: the AI won't replace it. Clearing the box lets the AI fill it again.
       if (t.value.trim()) t.dataset.typed = '1';
