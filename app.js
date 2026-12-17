@@ -152,35 +152,57 @@
     return `${SUPABASE_URL}/storage/v1/object/public/event-images/${path}`;
   }
 
-  // Asks the describe-event edge function (admins only) for a 2-sentence description.
-  async function suggestDescription(title) {
+  // Asks our describe-event edge function (admins only) for a 2-sentence description.
+  // The browser only ever calls functions/v1 on Supabase; the OpenRouter key stays on the server.
+  async function suggestDescription(title, location, timeoutMs = 25000) {
     const token = await getAccessToken();
-    if (!token) throw new Error('please sign in again.');
-    const res = await fetch(`${SUPABASE_URL}/functions/v1/describe-event`, {
-      method: 'POST',
-      headers: { apikey: SUPABASE_KEY, Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ title })
-    });
+    if (!token) throw new Error('please sign in again');
+    let res;
+    try {
+      res = await fetch(`${SUPABASE_URL}/functions/v1/describe-event`, {
+        method: 'POST',
+        signal: AbortSignal.timeout(timeoutMs),
+        headers: { apikey: SUPABASE_KEY, Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title, location })
+      });
+    } catch (err) {
+      throw new Error(err.name === 'TimeoutError' ? 'it took too long' : 'could not reach the AI service');
+    }
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || `status ${res.status}`);
+    if (!res.ok || !data.description) throw new Error(data.error || `status ${res.status}`);
     return data.description;
   }
 
-  async function suggestAndFill(btn) {
-    const form = btn.closest('form');
-    const title = form.querySelector('[name="title"]').value.trim();
+  // Create form only: once the title and location are filled in, write the description automatically.
+  // Never overwrites text the admin typed, and never blocks saving.
+  async function autoDescribe(form) {
+    if (!form || form.dataset.form !== 'event' || form.querySelector('[name="id"]').value) return;
+    const get = (n) => form.querySelector(`[name="${n}"]`).value.trim();
+    const title = get('title');
+    const location = [get('venue'), get('city')].filter(Boolean).join(', ');
     const area = form.querySelector('[name="description"]');
-    if (!title) return inlineError(form, 'Enter a title first.');
-    const label = btn.textContent;
-    btn.disabled = true;
-    btn.textContent = 'Thinking…';
+    const status = form.querySelector('#desc-status');
+    if (!title || !location || area.dataset.typed || !status) return;
+
+    const key = `${title}|${location}`;
+    if (form.dataset.aiKey === key) return; // already asked for these details
+    form.dataset.aiKey = key;
+    form.dataset.aiTried = '1';
+    const isCurrent = () => form.isConnected && form.dataset.aiKey === key && !area.dataset.typed;
+
+    status.className = 'ai-status thinking';
+    status.textContent = '🤔 Thinking of a description…';
     try {
-      area.value = await suggestDescription(title);
+      const text = await suggestDescription(title, location);
+      if (!isCurrent()) return;
+      area.value = text;
+      status.className = 'ai-status';
+      status.textContent = '✨ Written by AI. Edit it if you like.';
     } catch (err) {
-      inlineError(form, `AI suggestion failed: ${err.message}. You can write the description yourself.`);
-    } finally {
-      btn.disabled = false;
-      btn.textContent = label;
+      if (!isCurrent()) return;
+      delete form.dataset.aiKey; // let a later change try again
+      status.className = 'ai-status';
+      status.textContent = `😕 The AI couldn't write one right now (${err.message}). Write your own, or save without one.`;
     }
   }
 
@@ -432,10 +454,11 @@
       }
     }
 
-    // New events without a description get one from the AI. If it fails, the event is still saved without one.
-    if (!ev && !description) {
+    // If the automatic description never ran (e.g. saved straight away), try once, briefly.
+    // If it fails or is slow, the event is still saved without one.
+    if (!ev && !description && !form.dataset.aiTried) {
       try {
-        description = await suggestDescription(title);
+        description = await suggestDescription(title, [venue, city].filter(Boolean).join(', '), 10000);
       } catch (err) {
         description = '';
       }
@@ -785,8 +808,8 @@
             <div class="field"><label for="f-img-file">Or upload an image</label>
               <input id="f-img-file" type="file" name="imageFile" accept="image/jpeg,image/png,image/webp,image/gif" /></div>
             <div class="field"><label for="f-desc">Description</label>
-              <textarea id="f-desc" name="description" rows="5">${esc(v.description)}</textarea>
-              <button type="button" class="btn btn-secondary btn-small" data-action="suggest-desc" style="margin-top:6px">Suggest with AI</button></div>
+              <textarea id="f-desc" name="description" rows="5"${ev ? '' : ' placeholder="Filled in by AI once you enter the title, venue and city. You can also write your own."'}>${esc(v.description)}</textarea>
+              ${ev ? '' : '<div id="desc-status" class="ai-status" aria-live="polite"></div>'}</div>
             <button class="btn" type="submit">${ev ? 'Save changes' : 'Create event'}</button>
             ${ev ? '<a class="btn btn-secondary" href="#/admin">Cancel</a>' : ''}
           </form>
@@ -886,7 +909,6 @@
       case 'remove': removeFromCart(id, bundle); break;
       case 'delete': deleteEvent(id); break;
       case 'signout': signOutAndGo(); break;
-      case 'suggest-desc': suggestAndFill(el); break;
     }
   });
 
@@ -922,7 +944,18 @@
       const unit = findUnit(ev, t.value || null);
       const qty = $('#qty');
       if (ev && unit && qty) qty.innerHTML = qtyOptions(ev, getCart(), unit);
+    } else if (t.id === 'f-desc') {
+      // Text the admin writes is theirs: the AI won't replace it. Clearing the box lets the AI fill it again.
+      if (t.value.trim()) t.dataset.typed = '1';
+      else delete t.dataset.typed;
+      const status = $('#desc-status');
+      if (status) { status.className = 'ai-status'; status.textContent = ''; }
     }
+  });
+
+  // Leaving the title, venue or city field starts the automatic description (create form only).
+  app.addEventListener('change', (e) => {
+    if (['f-title', 'f-venue', 'f-city'].includes(e.target.id)) autoDescribe(e.target.form);
   });
 
   document.getElementById('auth-link').addEventListener('click', (e) => {

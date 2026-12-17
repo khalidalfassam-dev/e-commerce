@@ -149,3 +149,9 @@ td.actions .btn { margin-right: 6px; }
   .nav { gap: 12px; font-size: 0.9rem; }
   .brand { font-size: 1.2rem; }
 }
+
+/* AI description status under the description box */
+.ai-status { margin-top: 6px; font-size: 0.875rem; color: #6b6480; min-height: 1.2em; }
+.ai-status.thinking { animation: ai-pulse 1.2s ease-in-out infinite; }
+@keyframes ai-pulse { 50% { opacity: 0.45; } }
+@media (prefers-reduced-motion: reduce) { .ai-status.thinking { animation: none; } }
